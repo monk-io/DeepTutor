@@ -1,0 +1,232 @@
+namespace: deeptutor
+
+base:
+  defines: runnable
+
+  metadata:
+    name: "DeepTutor base"
+    description: "Base runnable for DeepTutor, an agent-native intelligent learning companion. It uses the public all-in-one GHCR image and stores all runtime data under /app/data."
+    tags: "ai-tutor,rag,education,llm,self-hosted"
+    website: "https://deeptutor.info/"
+    source: "https://github.com/HKUDS/DeepTutor"
+    publisher: "HKUDS"
+
+  variables:
+    image-tag:
+      type: string
+      value: "latest"
+      description: "Public ghcr.io/hkuds/deeptutor image tag to deploy."
+    backend-port:
+      type: int
+      value: 8001
+      description: "Port the FastAPI backend listens on inside the container."
+    frontend-port:
+      type: int
+      value: 3782
+      description: "Port the Next.js frontend listens on inside the container."
+    local-backend-host-port:
+      type: int
+      value: 8001
+      description: "Host port used by the local flavor for the backend API."
+    local-frontend-host-port:
+      type: int
+      value: 3782
+      description: "Host port used by the local flavor for the frontend web UI."
+    public-api-base-external:
+      type: string
+      value: ""
+      description: "Absolute browser-reachable API base URL written to next_public_api_base_external. Use this for split-origin deployments such as http://localhost:8001 in the local flavor."
+    public-api-base:
+      type: string
+      value: "/api"
+      description: "Same-origin browser API base written to next_public_api_base. The production stack uses /api so frontend requests are routed through Monk ingress to the backend."
+    auth-enabled:
+      type: bool
+      value: true
+      description: "Whether DeepTutor auth is enabled in auth.json. Production stack enables this and expects first-user registration or an inherited password hash."
+    auth-cookie-secure:
+      type: bool
+      value: true
+      description: "Whether auth cookies are marked Secure. Keep true behind HTTPS ingress, false for plain HTTP localhost."
+    auth-username:
+      type: string
+      value: "admin"
+      description: "Optional bootstrap username. Sensitive only when paired with a password hash; inherit and set with a non-default value if using bootstrap auth."
+    auth-password-hash:
+      type: string
+      value: ""
+      description: "Sensitive optional bcrypt password hash for bootstrap auth. Leave empty for first-user registration, or inherit and set from secret(auth-password-hash)."
+    token-expire-hours:
+      type: int
+      value: 24
+      description: "JWT token lifetime in hours when JSON auth is enabled."
+    sandbox-allow-subprocess:
+      type: bool
+      value: true
+      description: "Whether DeepTutor may use its restricted subprocess sandbox when no stronger sandbox runner is configured."
+    data-volume-size:
+      type: int
+      value: 10
+      description: "Persistent data volume size in GB for user settings, memory, knowledge bases, logs, and workspaces."
+    data-volume-name:
+      type: string
+      value: "deeptutor-data"
+      description: "Persistent Monk volume name for DeepTutor data. Override in inherited flavors so deployments do not share runtime settings."
+
+  containers:
+    app:
+      image: ghcr.io/hkuds/deeptutor
+      image-tag: <- $image-tag
+      restart: unless-stopped
+      privileged: false
+      cap-drop:
+        - "ALL"
+      memory: 4294967296
+      logs:
+        quota: "100M"
+        count: 5
+      mounted-volumes:
+        runtime-data:
+          path: /app/data
+
+  volumes:
+    runtime-data:
+      kind: local
+      size: <- $data-volume-size
+      name: <- $data-volume-name
+
+  services:
+    frontend:
+      container: app
+      port: <- $frontend-port
+      protocol: tcp
+      description: "DeepTutor web UI served by the embedded Next.js server."
+    api:
+      container: app
+      port: <- $backend-port
+      protocol: tcp
+      description: "DeepTutor FastAPI backend used by the web UI and SDK clients."
+
+  files:
+    system-json:
+      container: app
+      path: /app/data/user/settings/system.json
+      mode: 0644
+      contents: <- `{"version":1,"backend_port":${backend-port},"frontend_port":${frontend-port},"next_public_api_base_external":"${public-api-base-external}","next_public_api_base":"${public-api-base}","cors_origin":"","cors_origins":[],"disable_ssl_verify":false,"chat_attachment_dir":"","sandbox_allow_subprocess":${sandbox-allow-subprocess}}`
+    auth-json:
+      container: app
+      path: /app/data/user/settings/auth.json
+      mode: 0600
+      contents: <- `{"version":1,"enabled":${auth-enabled},"username":"${auth-username}","password_hash":"${auth-password-hash}","token_expire_hours":${token-expire-hours},"cookie_secure":${auth-cookie-secure}}`
+    integrations-json:
+      container: app
+      path: /app/data/user/settings/integrations.json
+      mode: 0600
+      raw: false
+      contents: |
+        {
+          "version": 1,
+          "pocketbase_url": "",
+          "pocketbase_port": 8090,
+          "pocketbase_external_url": "",
+          "pocketbase_admin_email": "",
+          "pocketbase_admin_password": ""
+        }
+
+stack:
+  defines: runnable
+  inherits: deeptutor/base
+
+  metadata:
+    name: "DeepTutor stack"
+    description: "Production-oriented DeepTutor stack using persistent storage, auth enabled, and ingress routes for the frontend and backend API. Configure LLM/search providers in the web Settings page after deploy."
+    tags: "ai-tutor,rag,education,llm,self-hosted,production"
+    website: "https://deeptutor.info/"
+    source: "https://github.com/HKUDS/DeepTutor"
+
+  variables:
+    data-volume-name:
+      type: string
+      value: "deeptutor-stack-data-monk"
+      description: "Dedicated persistent Monk volume name for the production-oriented stack."
+
+  services:
+    frontend:
+      container: app
+      port: <- $frontend-port
+      protocol: tcp
+      description: "DeepTutor web UI served by the embedded Next.js server through production ingress."
+      ingress-routes:
+        web:
+          path-prefix: /
+    api:
+      container: app
+      port: <- $backend-port
+      protocol: tcp
+      description: "DeepTutor FastAPI backend served through production ingress at /api."
+      ingress-routes:
+        api:
+          path-prefix: /api
+
+  checks:
+    readiness:
+      code: 'http-get-service("deeptutor/stack", "api", "/") get-member("status") 200 eq?'
+      period: 10
+      initial-delay: 10
+      attempts: 30
+
+local:
+  defines: runnable
+  inherits: deeptutor/base
+
+  metadata:
+    name: "DeepTutor local"
+    description: "Local verification flavor for DeepTutor. It publishes the frontend and backend on non-privileged localhost ports and leaves auth disabled for local testing."
+    tags: "ai-tutor,rag,education,llm,self-hosted,local"
+    website: "https://deeptutor.info/"
+    source: "https://github.com/HKUDS/DeepTutor"
+
+  variables:
+    public-api-base-external:
+      type: string
+      value: "http://localhost:8001"
+      description: "Browser-visible absolute API URL for local host-port access."
+    public-api-base:
+      type: string
+      value: ""
+      description: "Same-origin API base is unused in the local flavor because public-api-base-external points browsers at the published backend port."
+    auth-enabled:
+      type: bool
+      value: false
+      description: "Auth is disabled in the local flavor so the localhost UI can be verified without credentials."
+    auth-cookie-secure:
+      type: bool
+      value: false
+      description: "Secure cookies are disabled for the local plain-HTTP flavor."
+    data-volume-name:
+      type: string
+      value: "deeptutor-local-data-monk"
+      description: "Dedicated persistent Monk volume name for the local verification flavor."
+
+  services:
+    frontend:
+      container: app
+      port: <- $frontend-port
+      protocol: tcp
+      description: "DeepTutor web UI published to the local host for verification."
+      publish: true
+      host-port: <- $local-frontend-host-port
+    api:
+      container: app
+      port: <- $backend-port
+      protocol: tcp
+      description: "DeepTutor FastAPI backend published to the local host for verification."
+      publish: true
+      host-port: <- $local-backend-host-port
+
+  checks:
+    readiness:
+      code: 'http-get-service("deeptutor/local", "api", "/") get-member("status") 200 eq?'
+      period: 10
+      initial-delay: 10
+      attempts: 30
